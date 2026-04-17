@@ -1,0 +1,56 @@
+﻿:root {
+  font-family: 'Pretendard Variable', Pretendard, Inter, 'Segoe UI', 'Noto Sans KR', Arial, sans-serif;
+  line-height: 1.5;
+  font-weight: 400;
+  color: #13203a;
+  background: #eef3fb;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html, body, #root {
+  margin: 0;
+  min-width: 320px;
+  min-height: 100%;
+}
+
+body {
+  min-height: 100vh;
+}
+
+button {
+  border-radius: 12px;
+  border: 1px solid #b8c2d6;
+  min-height: 42px;
+  padding: 10px 15px;
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  font-family: inherit;
+  background-color: #fff;
+  color: #24314f;
+  box-shadow: 0 10px 24px -22px rgba(15, 23, 42, 0.5);
+  cursor: pointer;
+  transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease, background-color 0.18s ease;
+}
+
+button:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 14px 24px -20px rgba(15, 23, 42, 0.36);
+}
+
+button.secondary {
+  background: #fff;
+  color: #175cd3;
+  border-color: #a9b8d4;
+}
+
+a {
+  color: inherit;
+}

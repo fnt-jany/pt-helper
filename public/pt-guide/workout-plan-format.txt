@@ -1,0 +1,60 @@
+date: 2026-04-17
+title: ?? + ??
+focus:
+  - ??
+  - ??
+notes: ?? ???? ??? ?? 10% ??
+blocks:
+  - type: warmup
+    name: ???
+    items:
+      - id: treadmill-walk
+        order: 1
+        exercise: ???? ??
+        loadType: timed
+        transitionRestSec: 60
+        durationMin: 10
+        notes: ??? ?? ???
+  - type: main
+    name: ?? ??
+    items:
+      - id: barbell-squat
+        order: 2
+        exercise: ?? ???
+        loadType: weighted
+        restSec: 120
+        transitionRestSec: 180
+        notes: ?? ??
+        sets:
+          - targetReps: 10
+            targetWeightKg: 40
+          - targetReps: 8
+            targetWeightKg: 50
+          - targetReps: 8
+            targetWeightKg: 50
+      - id: leg-press
+        order: 3
+        exercise: ?????
+        loadType: weighted
+        restSec: 90
+        transitionRestSec: 120
+        sets:
+          - targetReps: 12
+            targetWeightKg: 80
+          - targetReps: 12
+            targetWeightKg: 80
+          - targetReps: 10
+            targetWeightKg: 90
+  - type: finisher
+    name: ???
+    items:
+      - id: plank
+        order: 4
+        exercise: ???
+        loadType: bodyweight
+        restSec: 45
+        transitionRestSec: 60
+        sets:
+          - targetSeconds: 45
+          - targetSeconds: 45
+          - targetSeconds: 45
