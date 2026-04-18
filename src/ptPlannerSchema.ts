@@ -81,7 +81,6 @@ export const workoutPlanSchema = {
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "id",
         "order",
         "exercise",
         "loadType",

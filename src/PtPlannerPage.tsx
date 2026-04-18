@@ -15,7 +15,7 @@ type WorkoutSet = {
 }
 
 type WorkoutItem = {
-  id: string
+  id?: string
   order: number
   exercise: string
   loadType: 'weighted' | 'bodyweight' | 'timed' | 'distance'
@@ -76,8 +76,39 @@ type ActiveTimerState = {
 }
 
 type ActiveRestState = ActiveTimerState & {
-  itemId: string
+  itemKey: string
   exercise: string
+}
+
+type ExerciseGuide = {
+  target: string
+  summary: string
+  cues: string[]
+  mistakes: string[]
+  caution: string
+  imageUrl: string
+  imageFullUrl: string
+  imageLinkUrl: string
+  videoUrl: string
+}
+
+type ExerciseImageCandidate = {
+  thumbUrl: string
+  imageUrl: string
+  sourceUrl: string
+}
+
+type ExerciseGuideDraft = {
+  target: string
+  summary: string
+  cues: string
+  mistakes: string
+  caution: string
+}
+
+type SelectedExerciseState = {
+  name: string
+  loadType: WorkoutItem['loadType']
 }
 
 const DRAFT_STORAGE_KEY = 'pt-planner-yaml-draft'
@@ -87,6 +118,7 @@ const REST_TIMER_STORAGE_PREFIX = 'pt-planner-rest-timer:'
 const SECONDS_TIMER_STORAGE_PREFIX = 'pt-planner-seconds-timer:'
 const DURATION_TIMER_STORAGE_PREFIX = 'pt-planner-duration-timer:'
 const TASK_COMMENT_STORAGE_PREFIX = 'pt-planner-task-comment:'
+const EXERCISE_LIBRARY_STORAGE_KEY = 'pt-planner-exercise-library'
 const SAMPLE_YAML = `date: 2026-04-17
 title: 하체 + 어깨
 focus:
@@ -97,8 +129,7 @@ blocks:
   - type: warmup
     name: 워밍업
     items:
-      - id: treadmill-walk
-        order: 1
+      - order: 1
         exercise: 러닝머신 걷기
         loadType: timed
         transitionRestSec: 60
@@ -107,8 +138,7 @@ blocks:
   - type: main
     name: 메인 운동
     items:
-      - id: barbell-squat
-        order: 2
+      - order: 2
         exercise: 바벨 스쿼트
         loadType: weighted
         restSec: 120
@@ -121,8 +151,7 @@ blocks:
             targetWeightKg: 50
           - targetReps: 8
             targetWeightKg: 50
-      - id: leg-press
-        order: 3
+      - order: 3
         exercise: 레그프레스
         loadType: weighted
         restSec: 90
@@ -137,8 +166,7 @@ blocks:
   - type: finisher
     name: 마무리
     items:
-      - id: plank
-        order: 4
+      - order: 4
         exercise: 플랭크
         loadType: bodyweight
         restSec: 45
@@ -151,7 +179,8 @@ blocks:
 const ajv = new Ajv2020({ allErrors: true, strict: false })
 const schemaValidator = ajv.compile(workoutPlanSchema)
 
-const getTaskKey = (itemId: string, taskIndex: number) => `${itemId}:${taskIndex}`
+const getItemKey = (item: WorkoutItem) => `${item.order}:${normalizeExerciseName(item.exercise)}`
+const getTaskKey = (itemKey: string, taskIndex: number) => `${itemKey}:${taskIndex}`
 const getSessionStorageKey = (sessionId: string) => `${SESSION_STORAGE_PREFIX}${sessionId}`
 const getProgressStorageKey = (sessionId: string) => `${PROGRESS_STORAGE_PREFIX}${sessionId}`
 const getRestTimerStorageKey = (sessionId: string) => `${REST_TIMER_STORAGE_PREFIX}${sessionId}`
@@ -162,6 +191,65 @@ const getTaskCommentStorageKey = (sessionId: string) => `${TASK_COMMENT_STORAGE_
 const getNowMs = (): number => Date.now()
 
 const formatElapsedMinutes = (elapsedSec: number) => (elapsedSec / 60).toFixed(1).replace(/\.0$/, '')
+const isRenderableImageUrl = (value: string) => /^https?:\/\//i.test(value) || value.includes('/wiki/Special:FilePath/')
+const compactExerciseName = (value: string) => value.trim().toLowerCase().replace(/[\s\-_/()]+/g, '')
+const EXERCISE_ALIASES: Record<string, string> = {
+  [compactExerciseName('레그프레스')]: compactExerciseName('레그프레스'),
+  [compactExerciseName('레그 프레스')]: compactExerciseName('레그프레스'),
+  [compactExerciseName('45도 레그프레스')]: compactExerciseName('레그프레스'),
+  [compactExerciseName('45도레그프레스')]: compactExerciseName('레그프레스'),
+  [compactExerciseName('바벨 스쿼트')]: compactExerciseName('바벨스쿼트'),
+  [compactExerciseName('바벨스쿼트')]: compactExerciseName('바벨스쿼트'),
+  [compactExerciseName('백 스쿼트')]: compactExerciseName('바벨스쿼트'),
+  [compactExerciseName('백스쿼트')]: compactExerciseName('바벨스쿼트'),
+  [compactExerciseName('플랭크')]: compactExerciseName('플랭크'),
+  [compactExerciseName('프론트 플랭크')]: compactExerciseName('플랭크'),
+  [compactExerciseName('프론트플랭크')]: compactExerciseName('플랭크'),
+}
+const normalizeExerciseName = (value: string) => {
+  const compact = compactExerciseName(value)
+  return EXERCISE_ALIASES[compact] ?? compact
+}
+const buildExerciseImageSearchUrl = (searchTerm: string) =>
+  `https://www.google.com/search?tbm=isch&q=${encodeURIComponent(searchTerm)}`
+const buildExerciseVideoSearchUrl = (exerciseName: string) => `https://www.youtube.com/results?search_query=${encodeURIComponent(`${exerciseName} 운동 자세`)}`
+const buildProxyImageUrl = (imageUrl: string) => `/api/image-proxy?url=${encodeURIComponent(imageUrl)}`
+
+const INITIAL_EXERCISE_LIBRARY: Record<string, ExerciseGuide> = {
+  [normalizeExerciseName('바벨 스쿼트')]: {
+    target: '바벨 스쿼트',
+    summary: '발 전체로 바닥을 밀고, 가슴과 복압을 유지한 채 앉았다가 일어납니다.',
+    cues: ['발과 무릎 방향을 맞춥니다.', '내려갈 때 엉덩이와 무릎을 함께 접습니다.', '올라올 때 발 전체로 강하게 밀어냅니다.'],
+    mistakes: ['무릎이 안쪽으로 모입니다.', '허리가 말리거나 상체가 과하게 숙여집니다.'],
+    caution: '무릎 통증이 있으면 중량과 가동범위를 줄입니다.',
+    imageUrl: 'https://commons.wikimedia.org/wiki/Special:FilePath/Barbell%20pad%20back%20squat.jpg?width=768',
+    imageFullUrl: 'https://commons.wikimedia.org/wiki/Special:FilePath/Barbell%20pad%20back%20squat.jpg',
+    imageLinkUrl: buildExerciseImageSearchUrl('barbell squat form'),
+    videoUrl: buildExerciseVideoSearchUrl('바벨 스쿼트'),
+  },
+  [normalizeExerciseName('레그프레스')]: {
+    target: '레그프레스',
+    summary: '발판을 밀어낼 때 무릎을 잠그지 말고, 허리가 뜨지 않게 유지합니다.',
+    cues: ['엉덩이와 허리를 시트에 고정합니다.', '내려올 때 무릎이 안쪽으로 모이지 않게 합니다.', '밀어낼 때 발 전체로 균등하게 힘을 줍니다.'],
+    mistakes: ['무릎을 끝까지 잠급니다.', '허리가 시트에서 뜹니다.'],
+    caution: '무릎이나 허리에 부담이 있으면 깊이를 줄입니다.',
+    imageUrl: 'https://commons.wikimedia.org/wiki/Special:FilePath/Leg%20Press%20Machine.jpg?width=768',
+    imageFullUrl: 'https://commons.wikimedia.org/wiki/Special:FilePath/Leg%20Press%20Machine.jpg',
+    imageLinkUrl: buildExerciseImageSearchUrl('leg press form'),
+    videoUrl: buildExerciseVideoSearchUrl('레그프레스'),
+  },
+  [normalizeExerciseName('플랭크')]: {
+    target: '플랭크',
+    summary: '머리부터 발뒤꿈치까지 일직선을 유지하고 복부에 계속 힘을 줍니다.',
+    cues: ['어깨 바로 아래에 팔꿈치를 둡니다.', '배와 엉덩이에 힘을 주어 몸통을 고정합니다.', '목을 꺾지 말고 시선은 바닥을 봅니다.'],
+    mistakes: ['엉덩이가 과하게 올라가거나 처집니다.', '허리가 꺾인 상태로 버팁니다.'],
+    caution: '허리 통증이 느껴지면 시간을 줄이거나 자세를 다시 잡습니다.',
+    imageUrl: 'https://commons.wikimedia.org/wiki/Special:FilePath/Fitness%20enthusiast%20performs%20plank%20exercise%20at%20home%20on%20yoga%20mat.jpg?width=768',
+    imageFullUrl: 'https://commons.wikimedia.org/wiki/Special:FilePath/Fitness%20enthusiast%20performs%20plank%20exercise%20at%20home%20on%20yoga%20mat.jpg',
+    imageLinkUrl: buildExerciseImageSearchUrl('plank form'),
+    videoUrl: buildExerciseVideoSearchUrl('플랭크'),
+  },
+}
 
 function restoreActiveTimer<T extends { remainingSec: number; totalSec: number; startedAt: number; endAt: number }>(timer: T | null): T | null {
   if (!timer) return null
@@ -182,6 +270,90 @@ function loadStoredState<T>(storageKey: string): T | null {
     return JSON.parse(saved) as T
   } catch {
     return null
+  }
+}
+
+function withAutoGuideLinks(
+  exerciseName: string,
+  guide: Omit<ExerciseGuide, 'imageUrl' | 'imageFullUrl' | 'imageLinkUrl' | 'videoUrl'> &
+    Partial<Pick<ExerciseGuide, 'imageUrl' | 'imageFullUrl' | 'imageLinkUrl' | 'videoUrl'>>,
+): ExerciseGuide {
+  return {
+    ...guide,
+    imageUrl: guide.imageUrl?.trim() || '',
+    imageFullUrl: guide.imageFullUrl?.trim() || guide.imageUrl?.trim() || '',
+    imageLinkUrl: guide.imageLinkUrl?.trim() || buildExerciseImageSearchUrl(exerciseName),
+    videoUrl: guide.videoUrl?.trim() || buildExerciseVideoSearchUrl(exerciseName),
+  }
+}
+
+function draftToGuide(exerciseName: string, draft: ExerciseGuideDraft): ExerciseGuide {
+  return withAutoGuideLinks(exerciseName, {
+    target: draft.target.trim() || exerciseName,
+    summary: draft.summary.trim(),
+    cues: draft.cues.split('\n').map((value) => value.trim()).filter(Boolean),
+    mistakes: draft.mistakes.split('\n').map((value) => value.trim()).filter(Boolean),
+    caution: draft.caution.trim(),
+  })
+}
+
+function buildDynamicGuide(exerciseName: string, loadType: WorkoutItem['loadType']): ExerciseGuide {
+  const loadTypeCopy = {
+    weighted: {
+      summary: `${exerciseName}은 중량 운동입니다. 시작 전 링크에서 자세를 먼저 확인하고, 중량보다 안정된 자세를 우선합니다.`,
+      cues: ['호흡과 복압을 먼저 잡고 시작합니다.', '반동보다 통제된 움직임으로 반복합니다.', '통증이 있으면 중량과 가동범위를 줄입니다.'],
+      mistakes: ['중량을 급하게 올립니다.', '내려가는 구간을 통제하지 못합니다.'],
+      caution: '워밍업 세트로 먼저 움직임을 점검합니다.',
+    },
+    bodyweight: {
+      summary: `${exerciseName}은 맨몸 운동입니다. 몸통 정렬을 먼저 잡고, 반동 없이 자세를 유지합니다.`,
+      cues: ['머리부터 골반까지 정렬을 유지합니다.', '목과 어깨에 불필요한 힘을 빼고 호흡합니다.', '가능한 범위에서 반복 품질을 유지합니다.'],
+      mistakes: ['속도만 빠르게 가져갑니다.', '자세가 무너지는데 반복을 계속합니다.'],
+      caution: '관절 통증이 있으면 시간을 줄이거나 난도를 낮춥니다.',
+    },
+    timed: {
+      summary: `${exerciseName}은 시간 기반 운동입니다. 목표 시간보다 자세 유지와 호흡 리듬을 우선합니다.`,
+      cues: ['처음부터 너무 빠르게 시작하지 않습니다.', '호흡 리듬을 일정하게 유지합니다.', '자세가 무너지기 전에 강도를 조절합니다.'],
+      mistakes: ['초반에 과하게 힘을 씁니다.', '피로가 오면 자세를 놓칩니다.'],
+      caution: '타이머를 보면서 현재 자세가 유지되는지 함께 확인합니다.',
+    },
+    distance: {
+      summary: `${exerciseName}은 거리 기반 운동입니다. 속도보다 페이스와 움직임의 안정성을 우선합니다.`,
+      cues: ['처음부터 과속하지 않고 일정 페이스를 유지합니다.', '호흡과 보폭 또는 리듬을 일정하게 가져갑니다.', '피로가 오면 페이스를 낮춰 자세를 유지합니다.'],
+      mistakes: ['초반에 과속합니다.', '페이스가 무너지는데 계속 밀어붙입니다.'],
+      caution: '통증이 생기면 즉시 속도를 낮추거나 중단합니다.',
+    },
+  }[loadType]
+
+  return withAutoGuideLinks(exerciseName, {
+    target: exerciseName,
+    summary: loadTypeCopy.summary,
+    cues: loadTypeCopy.cues,
+    mistakes: loadTypeCopy.mistakes,
+    caution: loadTypeCopy.caution,
+  })
+}
+
+function loadExerciseLibrary(): Record<string, ExerciseGuide> {
+  const saved = loadStoredState<Record<string, ExerciseGuide>>(EXERCISE_LIBRARY_STORAGE_KEY)
+  if (!saved) {
+    return INITIAL_EXERCISE_LIBRARY
+  }
+
+  const normalizedSaved = Object.fromEntries(
+    Object.entries(saved).map(([key, guide]) => [key, withAutoGuideLinks(guide.target || key, guide)]),
+  )
+
+  return { ...INITIAL_EXERCISE_LIBRARY, ...normalizedSaved }
+}
+
+function toGuideDraft(exerciseName: string, guide?: ExerciseGuide): ExerciseGuideDraft {
+  return {
+    target: guide?.target ?? exerciseName,
+    summary: guide?.summary ?? '',
+    cues: guide?.cues.join('\n') ?? '',
+    mistakes: guide?.mistakes.join('\n') ?? '',
+    caution: guide?.caution ?? '',
   }
 }
 
@@ -280,9 +452,11 @@ function formatTarget(set: WorkoutSet) {
 }
 
 function buildTasks(item: WorkoutItem): PlannerTask[] {
+  const itemKey = getItemKey(item)
+
   if (item.sets?.length) {
     return item.sets.map((set, index) => ({
-      key: getTaskKey(item.id, index),
+      key: getTaskKey(itemKey, index),
       label: `${index + 1}세트`,
       target: formatTarget(set),
       inputs: [
@@ -299,10 +473,10 @@ function buildTasks(item: WorkoutItem): PlannerTask[] {
   }
 
   if (typeof item.durationMin === 'number') {
-    return [{ key: getTaskKey(item.id, 0), label: '기록', target: `${item.durationMin}분`, inputs: ['actualDurationMin'], defaults: { actualDurationMin: String(item.durationMin) } }]
+    return [{ key: getTaskKey(itemKey, 0), label: '기록', target: `${item.durationMin}분`, inputs: ['actualDurationMin'], defaults: { actualDurationMin: String(item.durationMin) } }]
   }
 
-  return [{ key: getTaskKey(item.id, 0), label: '기록', target: `${item.distanceKm}km`, inputs: ['actualDistanceKm'], defaults: { actualDistanceKm: String(item.distanceKm) } }]
+  return [{ key: getTaskKey(itemKey, 0), label: '기록', target: `${item.distanceKm}km`, inputs: ['actualDistanceKm'], defaults: { actualDistanceKm: String(item.distanceKm) } }]
 }
 
 function getTaskDefault(): ProgressEntry {
@@ -319,6 +493,157 @@ function TaskField({ label, children }: { label: string; children: ReactNode }) 
     <div className="pt-task-field">
       <span>{label}</span>
       {children}
+    </div>
+  )
+}
+
+function ExerciseGuideSheet({
+  exerciseName,
+  guide,
+  imageUrl,
+  imageFullUrl,
+  imageLinkUrl,
+  videoUrl,
+  isDynamicFallback,
+  imageLoading,
+  imageError,
+  imageCandidates,
+  hasPrevImageCandidates,
+  hasNextImageCandidates,
+  draft,
+  editMode,
+  onClose,
+  onEdit,
+  onDraftChange,
+  onRegenerate,
+  onPickImage,
+  onOpenImage,
+  onPrevImageCandidates,
+  onNextImageCandidates,
+}: {
+  exerciseName: string
+  guide: ExerciseGuide
+  imageUrl: string
+  imageFullUrl: string
+  imageLinkUrl: string
+  videoUrl: string
+  isDynamicFallback: boolean
+  imageLoading: boolean
+  imageError: string
+  imageCandidates: ExerciseImageCandidate[]
+  hasPrevImageCandidates: boolean
+  hasNextImageCandidates: boolean
+  draft: ExerciseGuideDraft
+  editMode: boolean
+  onClose: () => void
+  onEdit: (value: boolean) => void
+  onDraftChange: (field: keyof ExerciseGuideDraft, value: string) => void
+  onRegenerate: () => void
+  onPickImage: (candidate: ExerciseImageCandidate) => void
+  onOpenImage: (imageUrl: string) => void
+  onPrevImageCandidates: () => void
+  onNextImageCandidates: () => void
+}) {
+  return (
+    <div className="pt-guide-overlay" onClick={onClose} role="presentation">
+      <section className="pt-guide-sheet" onClick={(event) => event.stopPropagation()}>
+        <div className="pt-guide-head">
+          <div>
+            <p className="pt-panel-kicker">운동 설명</p>
+            <h3>{exerciseName}</h3>
+          </div>
+          <button type="button" className="ghost" onClick={onClose}>닫기</button>
+        </div>
+
+        {editMode ? (
+          <div className="pt-guide-form">
+            <label>
+              <span>운동 이름</span>
+              <input value={draft.target} onChange={(event) => onDraftChange('target', event.target.value)} />
+            </label>
+            <label>
+              <span>한 줄 설명</span>
+              <textarea value={draft.summary} onChange={(event) => onDraftChange('summary', event.target.value)} />
+            </label>
+            <label>
+              <span>자세 포인트</span>
+              <textarea value={draft.cues} onChange={(event) => onDraftChange('cues', event.target.value)} placeholder={'한 줄에 하나씩 입력'} />
+            </label>
+            <label>
+              <span>자주 하는 실수</span>
+              <textarea value={draft.mistakes} onChange={(event) => onDraftChange('mistakes', event.target.value)} placeholder={'한 줄에 하나씩 입력'} />
+            </label>
+            <label>
+              <span>주의사항</span>
+              <textarea value={draft.caution} onChange={(event) => onDraftChange('caution', event.target.value)} />
+            </label>
+            <div className="pt-guide-actions">
+              <button type="button" className="secondary" onClick={() => onEdit(false)}>편집 닫기</button>
+            </div>
+          </div>
+        ) : (
+          <div className="pt-guide-body">
+            {isRenderableImageUrl(imageUrl) ? (
+              <button
+                type="button"
+                className="pt-guide-image-link"
+                onClick={(event) => {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  onOpenImage(imageFullUrl || imageUrl)
+                }}
+              >
+                <img className="pt-guide-image" src={buildProxyImageUrl(imageUrl)} alt={`${exerciseName} 자세 사진`} loading="lazy" />
+              </button>
+            ) : null}
+            {imageLoading ? <p className="pt-guide-image-loading">이미지 찾는 중...</p> : null}
+            {imageError ? <p className="pt-guide-image-error">{imageError}</p> : null}
+            {!imageUrl && imageCandidates.length ? (
+              <div className="pt-guide-candidate-section">
+                <div className="pt-guide-candidate-nav">
+                  <button type="button" className="secondary" onClick={onPrevImageCandidates} disabled={!hasPrevImageCandidates}>이전</button>
+                  <button type="button" className="secondary" onClick={onNextImageCandidates} disabled={!hasNextImageCandidates}>다음</button>
+                </div>
+                <div className="pt-guide-candidate-grid">
+                  {imageCandidates.map((candidate, index) => (
+                    <button
+                      key={`${candidate.thumbUrl}-${index}`}
+                      type="button"
+                      className="pt-guide-candidate"
+                      onClick={() => onPickImage(candidate)}
+                    >
+                      <img src={candidate.thumbUrl} alt={`${exerciseName} 후보 이미지 ${index + 1}`} loading="lazy" />
+                      <span>후보 {index + 1}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+            <p><strong>한 줄 설명:</strong> {guide.summary}</p>
+            <div className="pt-guide-links">
+              <a href={imageLinkUrl} target="_blank" rel="noreferrer">이미지 더보기</a>
+              <a href={videoUrl} target="_blank" rel="noreferrer">영상 보기</a>
+            </div>
+            {guide.cues.length ? (
+              <div>
+                <strong>자세 포인트</strong>
+                <ul>{guide.cues.map((cue) => <li key={cue}>{cue}</li>)}</ul>
+              </div>
+            ) : null}
+            {guide.mistakes.length ? (
+              <div>
+                <strong>자주 하는 실수</strong>
+                <ul>{guide.mistakes.map((mistake) => <li key={mistake}>{mistake}</li>)}</ul>
+              </div>
+            ) : null}
+            {guide.caution ? <p><strong>주의사항:</strong> {guide.caution}</p> : null}
+            <div className="pt-guide-actions">
+              <button type="button" className="secondary" onClick={onRegenerate}>재생성</button>
+              <button type="button" className="secondary" onClick={() => onEdit(true)}>{isDynamicFallback ? '직접 수정' : '설명 수정'}</button>
+            </div>
+          </div>
+        )}
+      </section>
     </div>
   )
 }
@@ -479,6 +804,15 @@ function PlanRunner({ session, onFinish, onHome }: { session: SessionPayload; on
   const [progress, setProgress] = useState<Record<string, ProgressEntry>>(() => loadProgress(session.id))
   const [taskComments, setTaskComments] = useState<Record<string, string>>(() => loadTaskComments(session.id))
   const [expandedCommentTaskKey, setExpandedCommentTaskKey] = useState<string | null>(null)
+  const [exerciseLibrary, setExerciseLibrary] = useState<Record<string, ExerciseGuide>>(() => loadExerciseLibrary())
+  const [selectedExercise, setSelectedExercise] = useState<SelectedExerciseState | null>(null)
+  const [guideEditMode, setGuideEditMode] = useState(false)
+  const [guideDraft, setGuideDraft] = useState<ExerciseGuideDraft>({ target: '', summary: '', cues: '', mistakes: '', caution: '' })
+  const [imageLoading, setImageLoading] = useState(false)
+  const [imageError, setImageError] = useState('')
+  const [imageCandidates, setImageCandidates] = useState<ExerciseImageCandidate[]>([])
+  const [imageCandidatePage, setImageCandidatePage] = useState(0)
+  const [imageViewerUrl, setImageViewerUrl] = useState('')
   const [activeRest, setActiveRest] = useState<ActiveRestState | null>(() => restoreActiveTimer(loadStoredState<ActiveRestState>(getRestTimerStorageKey(session.id))))
   const [activeSecondsTimer, setActiveSecondsTimer] = useState<ActiveTimerState | null>(() => restoreActiveTimer(loadStoredState<ActiveTimerState>(getSecondsTimerStorageKey(session.id))))
   const [activeDurationTimer, setActiveDurationTimer] = useState<ActiveTimerState | null>(() => restoreActiveTimer(loadStoredState<ActiveTimerState>(getDurationTimerStorageKey(session.id))))
@@ -490,6 +824,10 @@ function PlanRunner({ session, onFinish, onHome }: { session: SessionPayload; on
   useEffect(() => {
     localStorage.setItem(getTaskCommentStorageKey(session.id), JSON.stringify(taskComments))
   }, [taskComments, session.id])
+
+  useEffect(() => {
+    localStorage.setItem(EXERCISE_LIBRARY_STORAGE_KEY, JSON.stringify(exerciseLibrary))
+  }, [exerciseLibrary])
 
   useEffect(() => {
     if (!activeRest) {
@@ -613,6 +951,55 @@ function PlanRunner({ session, onFinish, onHome }: { session: SessionPayload; on
   const completedTasks = allTasks.filter((task) => mergeEntry(task, progress[task.key]).done).length
   const remainingTasks = allTasks.length - completedTasks
   const completionRate = allTasks.length ? Math.round((completedTasks / allTasks.length) * 100) : 0
+  const savedGuide = selectedExercise ? exerciseLibrary[normalizeExerciseName(selectedExercise.name)] : undefined
+  const selectedGuide = selectedExercise ? (savedGuide ?? buildDynamicGuide(selectedExercise.name, selectedExercise.loadType)) : null
+  const selectedImageUrl = selectedGuide?.imageUrl ?? ''
+  const selectedImageFullUrl = selectedGuide?.imageFullUrl ?? selectedGuide?.imageUrl ?? ''
+  const selectedImageLinkUrl = selectedGuide?.imageLinkUrl ?? ''
+  const selectedVideoUrl = selectedGuide?.videoUrl ?? ''
+  const visibleImageCandidates = imageCandidates.slice(imageCandidatePage * 3, imageCandidatePage * 3 + 3)
+  const hasPrevImageCandidates = imageCandidatePage > 0
+  const hasNextImageCandidates = (imageCandidatePage + 1) * 3 < imageCandidates.length
+
+  useEffect(() => {
+    if (!selectedExercise) {
+      return
+    }
+
+    if (selectedImageUrl) {
+      return
+    }
+
+    let cancelled = false
+
+    fetch(`/api/naver-images?q=${encodeURIComponent(selectedExercise.name)}`)
+      .then(async (response) => {
+        if (!response.ok) {
+          throw new Error(`naver images ${response.status}`)
+        }
+        return response.json() as Promise<{ candidates?: ExerciseImageCandidate[] }>
+      })
+      .then((payload) => {
+        if (cancelled) return
+        const candidates = payload.candidates ?? []
+        setImageCandidates(candidates)
+        setImageCandidatePage(0)
+        if (!candidates.length) {
+          setImageError('이미지를 찾지 못했습니다.')
+        }
+        setImageLoading(false)
+      })
+      .catch(() => {
+        setImageError('이미지를 불러오지 못했습니다.')
+        setImageCandidates([])
+        setImageCandidatePage(0)
+        setImageLoading(false)
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [selectedExercise, selectedImageUrl])
 
   const setField = (task: PlannerTask, field: keyof ProgressEntry, value: string | boolean) => {
     setProgress((current) => ({
@@ -632,8 +1019,84 @@ function PlanRunner({ session, onFinish, onHome }: { session: SessionPayload; on
     setExpandedCommentTaskKey((current) => (current === taskKey ? null : taskKey))
   }
 
+  const openExerciseGuide = (item: WorkoutItem) => {
+    const guide = exerciseLibrary[normalizeExerciseName(item.exercise)]
+    setSelectedExercise({ name: item.exercise, loadType: item.loadType })
+    setGuideEditMode(false)
+    setImageLoading(!guide?.imageUrl)
+    setImageError('')
+    setImageCandidates([])
+    setImageCandidatePage(0)
+    setGuideDraft(toGuideDraft(item.exercise, guide ?? buildDynamicGuide(item.exercise, item.loadType)))
+  }
+
+  const closeExerciseGuide = () => {
+    setSelectedExercise(null)
+    setGuideEditMode(false)
+    setImageLoading(false)
+    setImageError('')
+    setImageCandidates([])
+    setImageCandidatePage(0)
+    setImageViewerUrl('')
+    setGuideDraft({ target: '', summary: '', cues: '', mistakes: '', caution: '' })
+  }
+
+  const handleGuideDraftChange = (field: keyof ExerciseGuideDraft, value: string) => {
+    setGuideDraft((current) => {
+      const nextDraft = { ...current, [field]: value }
+
+      if (selectedExercise) {
+        const nextGuide = draftToGuide(selectedExercise.name, nextDraft)
+        setExerciseLibrary((currentLibrary) => ({
+          ...currentLibrary,
+          [normalizeExerciseName(selectedExercise.name)]: nextGuide,
+        }))
+      }
+
+      return nextDraft
+    })
+  }
+
+  const regenerateExerciseGuide = () => {
+    if (!selectedExercise) return
+
+    const nextGuide = buildDynamicGuide(selectedExercise.name, selectedExercise.loadType)
+    setImageError('')
+    setImageCandidates([])
+    setImageCandidatePage(0)
+    setImageLoading(true)
+    setExerciseLibrary((current) => ({
+      ...current,
+      [normalizeExerciseName(selectedExercise.name)]: nextGuide,
+    }))
+    setGuideEditMode(false)
+    setGuideDraft(toGuideDraft(selectedExercise.name, nextGuide))
+  }
+
+  const pickExerciseImage = (candidate: ExerciseImageCandidate) => {
+    if (!selectedExercise) return
+
+    setExerciseLibrary((current) => {
+      const currentGuide = current[normalizeExerciseName(selectedExercise.name)] ?? buildDynamicGuide(selectedExercise.name, selectedExercise.loadType)
+      return {
+        ...current,
+        [normalizeExerciseName(selectedExercise.name)]: {
+          ...currentGuide,
+          imageUrl: candidate.thumbUrl,
+          imageFullUrl: candidate.thumbUrl,
+          imageLinkUrl: candidate.sourceUrl,
+        },
+      }
+    })
+    setImageCandidates([])
+    setImageCandidatePage(0)
+    setImageError('')
+    setImageLoading(false)
+  }
+
   const handleTaskToggle = (task: PlannerTask, item: WorkoutItem, tasks: PlannerTask[], checked: boolean) => {
     setField(task, 'done', checked)
+    const itemKey = getItemKey(item)
 
     if (!checked) {
       setActiveRest((current) => (current?.taskKey === task.key ? null : current))
@@ -649,7 +1112,7 @@ function PlanRunner({ session, onFinish, onHome }: { session: SessionPayload; on
     if (typeof restDuration === 'number' && restDuration > 0) {
       const startedAt = getNowMs()
       setActiveRest({
-        itemId: item.id,
+        itemKey,
         taskKey: task.key,
         exercise: item.exercise,
         remainingSec: restDuration,
@@ -765,19 +1228,25 @@ function PlanRunner({ session, onFinish, onHome }: { session: SessionPayload; on
               <div className="pt-exercise-list">
                 {block.items.map((item) => {
                   const tasks = buildTasks(item)
+                  const itemKey = getItemKey(item)
                   const doneCount = tasks.filter((task) => mergeEntry(task, progress[task.key]).done).length
                   const cardStateClass = doneCount === 0 ? ' is-idle' : doneCount === tasks.length ? ' is-complete' : ' is-active'
                   return (
-                    <article key={item.id} className={`pt-exercise-card${cardStateClass}`}>
+                    <article key={itemKey} className={`pt-exercise-card${cardStateClass}`}>
                       <div className="pt-exercise-head">
-                        <div><p className="pt-order">#{item.order}</p><h4>{item.exercise}</h4></div>
+                        <div>
+                          <p className="pt-order">#{item.order}</p>
+                          <button type="button" className="pt-exercise-name" onClick={() => openExerciseGuide(item)}>
+                            <h4>{item.exercise}</h4>
+                          </button>
+                        </div>
                         <div className="pt-exercise-meta"><span>{doneCount}/{tasks.length} 완료</span>{typeof item.restSec === 'number' ? <span>세트 휴식 {item.restSec}초</span> : null}{typeof item.transitionRestSec === 'number' ? <span>운동 간 휴식 {item.transitionRestSec}초</span> : null}</div>
                       </div>
                       {item.notes ? <p className="pt-exercise-note">{item.notes}</p> : null}
                       <div className="pt-task-list">
                         {tasks.map((task) => {
                           const entry = mergeEntry(task, progress[task.key])
-                          const showRest = activeRest?.itemId === item.id && activeRest.taskKey === task.key
+                          const showRest = activeRest?.itemKey === itemKey && activeRest.taskKey === task.key
                           const remainingRestSec = showRest ? activeRest.remainingSec : 0
                           const restMinutes = String(Math.floor(remainingRestSec / 60)).padStart(2, '0')
                           const restSeconds = String(remainingRestSec % 60).padStart(2, '0')
@@ -830,6 +1299,39 @@ function PlanRunner({ session, onFinish, onHome }: { session: SessionPayload; on
           <button type="button" className="primary" onClick={onFinish}>운동 종료</button>
         </div>
       </section>
+      {selectedExercise && selectedGuide ? (
+        <ExerciseGuideSheet
+          exerciseName={selectedExercise.name}
+          guide={selectedGuide}
+          imageUrl={selectedImageUrl}
+          imageFullUrl={selectedImageFullUrl}
+          imageLinkUrl={selectedImageLinkUrl}
+          videoUrl={selectedVideoUrl}
+          isDynamicFallback={!savedGuide}
+          imageLoading={imageLoading}
+          imageError={imageError}
+          imageCandidates={visibleImageCandidates}
+          hasPrevImageCandidates={hasPrevImageCandidates}
+          hasNextImageCandidates={hasNextImageCandidates}
+          draft={guideDraft}
+          editMode={guideEditMode}
+          onClose={closeExerciseGuide}
+          onEdit={setGuideEditMode}
+          onDraftChange={handleGuideDraftChange}
+          onRegenerate={regenerateExerciseGuide}
+          onPickImage={pickExerciseImage}
+          onOpenImage={setImageViewerUrl}
+          onPrevImageCandidates={() => setImageCandidatePage((current) => Math.max(0, current - 1))}
+          onNextImageCandidates={() => setImageCandidatePage((current) => current + 1)}
+        />
+      ) : null}
+      {imageViewerUrl ? (
+        <div className="pt-guide-overlay" onClick={() => setImageViewerUrl('')} role="presentation">
+          <div className="pt-guide-image-viewer" onClick={() => setImageViewerUrl('')}>
+            <img src={buildProxyImageUrl(imageViewerUrl)} alt="운동 전체 이미지" />
+          </div>
+        </div>
+      ) : null}
     </main>
   )
 }
@@ -1010,13 +1512,22 @@ export default function PtPlannerPage() {
     setViewMode('run')
   }
 
+  const returnToMain = (options?: { clearDraft?: boolean }) => {
+    replaceView('edit')
+    setSessionId(null)
+    setViewMode('edit')
+
+    if (options?.clearDraft) {
+      setYamlText('')
+      setCopyStatus('')
+      localStorage.removeItem(DRAFT_STORAGE_KEY)
+    }
+  }
+
   if (viewMode === 'help') {
     return (
       <HelpPage
-        onHome={() => {
-          replaceView('edit')
-          setViewMode('edit')
-        }}
+        onHome={() => returnToMain()}
       />
     )
   }
@@ -1026,11 +1537,7 @@ export default function PtPlannerPage() {
       return (
         <PlanRunner
           session={session}
-          onHome={() => {
-            replaceView('edit')
-            setSessionId(null)
-            setViewMode('edit')
-          }}
+          onHome={() => returnToMain({ clearDraft: true })}
           onFinish={() => {
             replaceView('result', session.id)
             setViewMode('result')
@@ -1042,11 +1549,7 @@ export default function PtPlannerPage() {
     return (
       <ResultPage
         session={session}
-        onHome={() => {
-          replaceView('edit')
-          setSessionId(null)
-          setViewMode('edit')
-        }}
+        onHome={() => returnToMain({ clearDraft: true })}
         onBack={() => {
           replaceView('run', session.id)
           setViewMode('run')

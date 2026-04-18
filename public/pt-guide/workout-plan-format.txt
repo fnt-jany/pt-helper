@@ -1,30 +1,28 @@
-date: 2026-04-17
-title: ?? + ??
+﻿date: 2026-04-17
+title: 하체 + 어깨
 focus:
-  - ??
-  - ??
-notes: ?? ???? ??? ?? 10% ??
+  - 하체
+  - 어깨
+notes: 무릎 불편하면 스쿼트 중량 10% 감량
 blocks:
   - type: warmup
-    name: ???
+    name: 워밍업
     items:
-      - id: treadmill-walk
-        order: 1
-        exercise: ???? ??
+      - order: 1
+        exercise: 러닝머신 걷기
         loadType: timed
         transitionRestSec: 60
         durationMin: 10
-        notes: ??? ?? ???
+        notes: 천천히 체온 올리기
   - type: main
-    name: ?? ??
+    name: 메인 운동
     items:
-      - id: barbell-squat
-        order: 2
-        exercise: ?? ???
+      - order: 2
+        exercise: 바벨 스쿼트
         loadType: weighted
         restSec: 120
         transitionRestSec: 180
-        notes: ?? ??
+        notes: 복압 유지
         sets:
           - targetReps: 10
             targetWeightKg: 40
@@ -32,9 +30,8 @@ blocks:
             targetWeightKg: 50
           - targetReps: 8
             targetWeightKg: 50
-      - id: leg-press
-        order: 3
-        exercise: ?????
+      - order: 3
+        exercise: 레그프레스
         loadType: weighted
         restSec: 90
         transitionRestSec: 120
@@ -46,11 +43,10 @@ blocks:
           - targetReps: 10
             targetWeightKg: 90
   - type: finisher
-    name: ???
+    name: 마무리
     items:
-      - id: plank
-        order: 4
-        exercise: ???
+      - order: 4
+        exercise: 플랭크
         loadType: bodyweight
         restSec: 45
         transitionRestSec: 60
