@@ -1,4 +1,4 @@
-﻿import { useEffect, useMemo, useState } from 'react'
+﻿import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import Ajv2020 from 'ajv/dist/2020'
 import type { ErrorObject } from 'ajv'
@@ -21,6 +21,7 @@ type WorkoutItem = {
   loadType: 'weighted' | 'bodyweight' | 'timed' | 'distance'
   restSec?: number
   transitionRestSec?: number
+  targetIncline?: number
   durationMin?: number
   distanceKm?: number
   notes?: string
@@ -48,13 +49,14 @@ type ProgressEntry = {
   actualSeconds: string
   actualDurationMin: string
   actualDistanceKm: string
+  actualIncline: string
 }
 
 type PlannerTask = {
   key: string
   label: string
   target: string
-  inputs: Array<'actualReps' | 'actualWeightKg' | 'actualSeconds' | 'actualDurationMin' | 'actualDistanceKm'>
+  inputs: Array<'actualReps' | 'actualWeightKg' | 'actualSeconds' | 'actualDurationMin' | 'actualDistanceKm' | 'actualIncline'>
   defaults: Partial<Omit<ProgressEntry, 'done'>>
 }
 
@@ -63,6 +65,8 @@ type SessionPayload = {
   yamlText: string
   plan: WorkoutPlan
   createdAt: string
+  startedAt: string
+  finishedAt?: string
 }
 
 type ViewMode = 'edit' | 'help' | 'run' | 'result'
@@ -111,6 +115,19 @@ type SelectedExerciseState = {
   loadType: WorkoutItem['loadType']
 }
 
+type WakeLockSentinelLike = {
+  released: boolean
+  release: () => Promise<void>
+}
+
+type NavigatorWithWakeLock = Navigator & {
+  wakeLock?: {
+    request: (type: 'screen') => Promise<WakeLockSentinelLike>
+  }
+}
+
+type SoundLevel = 'off' | 'medium' | 'loud'
+
 const DRAFT_STORAGE_KEY = 'pt-planner-yaml-draft'
 const SESSION_STORAGE_PREFIX = 'pt-planner-session:'
 const PROGRESS_STORAGE_PREFIX = 'pt-planner-progress:'
@@ -118,7 +135,9 @@ const REST_TIMER_STORAGE_PREFIX = 'pt-planner-rest-timer:'
 const SECONDS_TIMER_STORAGE_PREFIX = 'pt-planner-seconds-timer:'
 const DURATION_TIMER_STORAGE_PREFIX = 'pt-planner-duration-timer:'
 const TASK_COMMENT_STORAGE_PREFIX = 'pt-planner-task-comment:'
-const EXERCISE_LIBRARY_STORAGE_KEY = 'pt-planner-exercise-library'
+const EXERCISE_LIBRARY_STORAGE_KEY = 'pt-planner-exercise-library-v2'
+const WAKE_LOCK_PREFERENCE_KEY = 'pt-planner-wake-lock-enabled'
+const SOUND_LEVEL_STORAGE_KEY = 'pt-planner-sound-level'
 const SAMPLE_YAML = `date: 2026-04-17
 title: 하체 + 어깨
 focus:
@@ -134,6 +153,7 @@ blocks:
         loadType: timed
         transitionRestSec: 60
         durationMin: 10
+        targetIncline: 3
         notes: 천천히 체온 올리기
   - type: main
     name: 메인 운동
@@ -189,6 +209,119 @@ const getDurationTimerStorageKey = (sessionId: string) => `${DURATION_TIMER_STOR
 const getTaskCommentStorageKey = (sessionId: string) => `${TASK_COMMENT_STORAGE_PREFIX}${sessionId}`
 
 const getNowMs = (): number => Date.now()
+let plannerAudioContext: AudioContext | null = null
+
+function ensurePlannerAudioContext() {
+  const AudioContextCtor = window.AudioContext || (window as typeof window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+  if (!AudioContextCtor) return null
+
+  if (!plannerAudioContext) {
+    plannerAudioContext = new AudioContextCtor()
+  }
+
+  if (plannerAudioContext.state === 'suspended') {
+    plannerAudioContext.resume().catch(() => {})
+  }
+
+  return plannerAudioContext
+}
+
+function playCountdownBeep(peakGain = 0.16) {
+  const audioContext = ensurePlannerAudioContext()
+  if (!audioContext) return
+
+  const oscillator = audioContext.createOscillator()
+  const gainNode = audioContext.createGain()
+  const now = audioContext.currentTime
+
+  oscillator.type = 'square'
+  oscillator.frequency.setValueAtTime(880, now)
+  gainNode.gain.setValueAtTime(0.0001, now)
+  gainNode.gain.exponentialRampToValueAtTime(peakGain, now + 0.01)
+  gainNode.gain.exponentialRampToValueAtTime(0.0001, now + 0.12)
+
+  oscillator.connect(gainNode)
+  gainNode.connect(audioContext.destination)
+  oscillator.start(now)
+  oscillator.stop(now + 0.13)
+}
+
+function playTimerDoneBeep(peakGain = 0.22) {
+  const audioContext = ensurePlannerAudioContext()
+  if (!audioContext) return
+
+  const oscillator = audioContext.createOscillator()
+  const gainNode = audioContext.createGain()
+  const now = audioContext.currentTime
+
+  oscillator.type = 'triangle'
+  oscillator.frequency.setValueAtTime(1320, now)
+  gainNode.gain.setValueAtTime(0.0001, now)
+  gainNode.gain.exponentialRampToValueAtTime(peakGain, now + 0.01)
+  gainNode.gain.exponentialRampToValueAtTime(0.0001, now + 0.2)
+
+  oscillator.connect(gainNode)
+  gainNode.connect(audioContext.destination)
+  oscillator.start(now)
+  oscillator.stop(now + 0.22)
+}
+
+function maybePlayCountdownBeep(timerKey: string, remainingSec: number, markerRef: React.MutableRefObject<string>, onBeep: () => void) {
+  if (remainingSec < 1 || remainingSec > 3) return
+
+  const nextMarker = `${timerKey}:${remainingSec}`
+  if (markerRef.current === nextMarker) return
+
+  markerRef.current = nextMarker
+  onBeep()
+}
+
+function maybePlayTimerDoneBeep(timerKey: string, remainingSec: number, markerRef: React.MutableRefObject<string>, onBeep: () => void) {
+  if (remainingSec !== 0) return
+
+  const nextMarker = `${timerKey}:done`
+  if (markerRef.current === nextMarker) return
+
+  markerRef.current = nextMarker
+  onBeep()
+}
+
+function formatKstDateTime(value?: string) {
+  if (!value) return '-'
+
+  const formatter = new Intl.DateTimeFormat('ko-KR', {
+    timeZone: 'Asia/Seoul',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  })
+
+  const parts = Object.fromEntries(formatter.formatToParts(new Date(value)).map((part) => [part.type, part.value]))
+  return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`
+}
+
+function formatElapsedTime(startedAt?: string, endedAt?: string) {
+  if (!startedAt) return '-'
+
+  const startMs = new Date(startedAt).getTime()
+  const endMs = endedAt ? new Date(endedAt).getTime() : getNowMs()
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) {
+    return '-'
+  }
+
+  const totalSec = Math.floor((endMs - startMs) / 1000)
+  const hours = Math.floor(totalSec / 3600)
+  const minutes = Math.floor((totalSec % 3600) / 60)
+  const seconds = totalSec % 60
+
+  if (hours > 0) {
+    return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
+  }
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
+}
 
 const formatElapsedMinutes = (elapsedSec: number) => (elapsedSec / 60).toFixed(1).replace(/\.0$/, '')
 const isRenderableImageUrl = (value: string) => /^https?:\/\//i.test(value) || value.includes('/wiki/Special:FilePath/')
@@ -208,7 +341,9 @@ const EXERCISE_ALIASES: Record<string, string> = {
 }
 const normalizeExerciseName = (value: string) => {
   const compact = compactExerciseName(value)
-  return EXERCISE_ALIASES[compact] ?? compact
+  const canonical = compact
+    .replace(/스트레칭/g, '스트레치')
+  return EXERCISE_ALIASES[canonical] ?? canonical
 }
 const buildExerciseImageSearchUrl = (searchTerm: string) =>
   `https://www.google.com/search?tbm=isch&q=${encodeURIComponent(searchTerm)}`
@@ -347,6 +482,12 @@ function loadExerciseLibrary(): Record<string, ExerciseGuide> {
   return { ...INITIAL_EXERCISE_LIBRARY, ...normalizedSaved }
 }
 
+function normalizeExerciseLibrary(library: Record<string, ExerciseGuide>): Record<string, ExerciseGuide> {
+  return Object.fromEntries(
+    Object.entries(library).map(([key, guide]) => [normalizeExerciseName(guide.target || key), withAutoGuideLinks(guide.target || key, guide)]),
+  )
+}
+
 function toGuideDraft(exerciseName: string, guide?: ExerciseGuide): ExerciseGuideDraft {
   return {
     target: guide?.target ?? exerciseName,
@@ -453,6 +594,7 @@ function formatTarget(set: WorkoutSet) {
 
 function buildTasks(item: WorkoutItem): PlannerTask[] {
   const itemKey = getItemKey(item)
+  const inclineTarget = typeof item.targetIncline === 'number' ? `경사 ${item.targetIncline}` : ''
 
   if (item.sets?.length) {
     return item.sets.map((set, index) => ({
@@ -473,14 +615,32 @@ function buildTasks(item: WorkoutItem): PlannerTask[] {
   }
 
   if (typeof item.durationMin === 'number') {
-    return [{ key: getTaskKey(itemKey, 0), label: '기록', target: `${item.durationMin}분`, inputs: ['actualDurationMin'], defaults: { actualDurationMin: String(item.durationMin) } }]
+    return [{
+      key: getTaskKey(itemKey, 0),
+      label: '기록',
+      target: [item.durationMin ? `${item.durationMin}분` : '', inclineTarget].filter(Boolean).join(' · '),
+      inputs: ['actualDurationMin', ...(typeof item.targetIncline === 'number' ? ['actualIncline' as const] : [])],
+      defaults: {
+        actualDurationMin: String(item.durationMin),
+        ...(typeof item.targetIncline === 'number' ? { actualIncline: String(item.targetIncline) } : {}),
+      },
+    }]
   }
 
-  return [{ key: getTaskKey(itemKey, 0), label: '기록', target: `${item.distanceKm}km`, inputs: ['actualDistanceKm'], defaults: { actualDistanceKm: String(item.distanceKm) } }]
+  return [{
+    key: getTaskKey(itemKey, 0),
+    label: '기록',
+    target: [typeof item.distanceKm === 'number' ? `${item.distanceKm}km` : '', inclineTarget].filter(Boolean).join(' · '),
+    inputs: ['actualDistanceKm', ...(typeof item.targetIncline === 'number' ? ['actualIncline' as const] : [])],
+    defaults: {
+      actualDistanceKm: String(item.distanceKm),
+      ...(typeof item.targetIncline === 'number' ? { actualIncline: String(item.targetIncline) } : {}),
+    },
+  }]
 }
 
 function getTaskDefault(): ProgressEntry {
-  return { done: false, actualReps: '', actualWeightKg: '', actualSeconds: '', actualDurationMin: '', actualDistanceKm: '' }
+  return { done: false, actualReps: '', actualWeightKg: '', actualSeconds: '', actualDurationMin: '', actualDistanceKm: '', actualIncline: '' }
 }
 
 function mergeEntry(task: PlannerTask, entry?: ProgressEntry): ProgressEntry {
@@ -748,20 +908,24 @@ function formatActualValue(task: PlannerTask, entry: ProgressEntry) {
   if (task.inputs.includes('actualSeconds') && entry.actualSeconds) parts.push(`${entry.actualSeconds}초`)
   if (task.inputs.includes('actualDurationMin') && entry.actualDurationMin) parts.push(`${entry.actualDurationMin}분`)
   if (task.inputs.includes('actualDistanceKm') && entry.actualDistanceKm) parts.push(`${entry.actualDistanceKm}km`)
+  if (task.inputs.includes('actualIncline') && entry.actualIncline) parts.push(`경사 ${entry.actualIncline}`)
   return parts.join(' · ') || '기록 없음'
 }
 
-function buildResultText(plan: WorkoutPlan, progress: Record<string, ProgressEntry>, taskComments: Record<string, string>) {
+function buildResultText(session: SessionPayload, progress: Record<string, ProgressEntry>, taskComments: Record<string, string>) {
   const lines = [
     '운동 결과',
-    `날짜: ${plan.date}`,
-    `제목: ${plan.title}`,
-    plan.focus?.length ? `부위: ${plan.focus.join(', ')}` : '',
-    plan.notes ? `메모: ${plan.notes}` : '',
+    `날짜: ${session.plan.date}`,
+    `제목: ${session.plan.title}`,
+    `시작: ${formatKstDateTime(session.startedAt || session.createdAt)}`,
+    `종료: ${formatKstDateTime(session.finishedAt)}`,
+    `운동시간: ${formatElapsedTime(session.startedAt || session.createdAt, session.finishedAt)}`,
+    session.plan.focus?.length ? `부위: ${session.plan.focus.join(', ')}` : '',
+    session.plan.notes ? `메모: ${session.plan.notes}` : '',
     '',
   ].filter(Boolean)
 
-  plan.blocks.forEach((block) => {
+  session.plan.blocks.forEach((block) => {
     const blockLines: string[] = []
 
     block.items
@@ -805,6 +969,7 @@ function PlanRunner({ session, onFinish, onHome }: { session: SessionPayload; on
   const [taskComments, setTaskComments] = useState<Record<string, string>>(() => loadTaskComments(session.id))
   const [expandedCommentTaskKey, setExpandedCommentTaskKey] = useState<string | null>(null)
   const [exerciseLibrary, setExerciseLibrary] = useState<Record<string, ExerciseGuide>>(() => loadExerciseLibrary())
+  const [serverLibraryReady, setServerLibraryReady] = useState(false)
   const [selectedExercise, setSelectedExercise] = useState<SelectedExerciseState | null>(null)
   const [guideEditMode, setGuideEditMode] = useState(false)
   const [guideDraft, setGuideDraft] = useState<ExerciseGuideDraft>({ target: '', summary: '', cues: '', mistakes: '', caution: '' })
@@ -813,9 +978,115 @@ function PlanRunner({ session, onFinish, onHome }: { session: SessionPayload; on
   const [imageCandidates, setImageCandidates] = useState<ExerciseImageCandidate[]>([])
   const [imageCandidatePage, setImageCandidatePage] = useState(0)
   const [imageViewerUrl, setImageViewerUrl] = useState('')
+  const [elapsedNow, setElapsedNow] = useState(() => getNowMs())
+  const [isSoundTesting, setIsSoundTesting] = useState(false)
+  const [keepScreenAwake, setKeepScreenAwake] = useState(() => localStorage.getItem(WAKE_LOCK_PREFERENCE_KEY) !== 'false')
+  const [soundLevel, setSoundLevel] = useState<SoundLevel>(() => {
+    const stored = localStorage.getItem(SOUND_LEVEL_STORAGE_KEY)
+    return stored === 'off' || stored === 'medium' || stored === 'loud' ? stored : 'loud'
+  })
+  const [wakeLockStatus, setWakeLockStatus] = useState<'idle' | 'active' | 'unsupported' | 'error'>('idle')
   const [activeRest, setActiveRest] = useState<ActiveRestState | null>(() => restoreActiveTimer(loadStoredState<ActiveRestState>(getRestTimerStorageKey(session.id))))
   const [activeSecondsTimer, setActiveSecondsTimer] = useState<ActiveTimerState | null>(() => restoreActiveTimer(loadStoredState<ActiveTimerState>(getSecondsTimerStorageKey(session.id))))
   const [activeDurationTimer, setActiveDurationTimer] = useState<ActiveTimerState | null>(() => restoreActiveTimer(loadStoredState<ActiveTimerState>(getDurationTimerStorageKey(session.id))))
+  const restBeepMarkerRef = useRef('')
+  const secondsBeepMarkerRef = useRef('')
+  const durationBeepMarkerRef = useRef('')
+  const soundTestTimeoutsRef = useRef<number[]>([])
+  const wakeLockRef = useRef<WakeLockSentinelLike | null>(null)
+  const playConfiguredCountdownBeep = useCallback(() => {
+    if (soundLevel === 'off') return
+    playCountdownBeep(soundLevel === 'loud' ? 0.16 : 0.1)
+  }, [soundLevel])
+  const playConfiguredDoneBeep = useCallback(() => {
+    if (soundLevel === 'off') return
+    playTimerDoneBeep(soundLevel === 'loud' ? 0.22 : 0.14)
+  }, [soundLevel])
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setElapsedNow(getNowMs()), 1000)
+    return () => window.clearInterval(timer)
+  }, [])
+
+  useEffect(() => () => {
+    soundTestTimeoutsRef.current.forEach((timeoutId) => window.clearTimeout(timeoutId))
+    soundTestTimeoutsRef.current = []
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+
+    const releaseWakeLock = async () => {
+      const sentinel = wakeLockRef.current
+      wakeLockRef.current = null
+      if (!sentinel || sentinel.released) return
+
+      try {
+        await sentinel.release()
+      } catch {
+        // ignore release failures during cleanup
+      }
+    }
+
+    const requestWakeLock = async () => {
+      const wakeLockApi = (navigator as NavigatorWithWakeLock).wakeLock
+      if (!wakeLockApi?.request) {
+        if (!cancelled) {
+          setWakeLockStatus('unsupported')
+        }
+        return
+      }
+
+      if (document.visibilityState !== 'visible') {
+        return
+      }
+
+      try {
+        if (wakeLockRef.current?.released === false) {
+          if (!cancelled) {
+            setWakeLockStatus('active')
+          }
+          return
+        }
+
+        const sentinel = await wakeLockApi.request('screen')
+        if (cancelled) {
+          await sentinel.release().catch(() => {})
+          return
+        }
+
+        wakeLockRef.current = sentinel
+        setWakeLockStatus('active')
+      } catch {
+        if (!cancelled) {
+          setWakeLockStatus('error')
+        }
+      }
+    }
+
+    if (!keepScreenAwake) {
+      releaseWakeLock().catch(() => {})
+      return
+    }
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        requestWakeLock().catch(() => {})
+        return
+      }
+
+      setWakeLockStatus((current) => (current === 'unsupported' ? current : 'idle'))
+    }
+
+    requestWakeLock().catch(() => {})
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+
+    return () => {
+      cancelled = true
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
+      releaseWakeLock().catch(() => {})
+    }
+  }, [keepScreenAwake])
 
   useEffect(() => {
     localStorage.setItem(getProgressStorageKey(session.id), JSON.stringify(progress))
@@ -830,7 +1101,59 @@ function PlanRunner({ session, onFinish, onHome }: { session: SessionPayload; on
   }, [exerciseLibrary])
 
   useEffect(() => {
+    localStorage.setItem(WAKE_LOCK_PREFERENCE_KEY, String(keepScreenAwake))
+  }, [keepScreenAwake])
+
+  useEffect(() => {
+    localStorage.setItem(SOUND_LEVEL_STORAGE_KEY, soundLevel)
+  }, [soundLevel])
+
+  useEffect(() => {
+    let cancelled = false
+
+    fetch('/api/exercise-library')
+      .then(async (response) => {
+        if (!response.ok) {
+          throw new Error(`exercise library ${response.status}`)
+        }
+        return response.json() as Promise<{ library?: Record<string, ExerciseGuide> }>
+      })
+      .then((payload) => {
+        if (cancelled) return
+        const serverLibrary = normalizeExerciseLibrary(payload.library ?? {})
+        setExerciseLibrary((current) => ({ ...current, ...serverLibrary }))
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) {
+          setServerLibraryReady(true)
+        }
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!serverLibraryReady) {
+      return
+    }
+
+    const timer = window.setTimeout(() => {
+      fetch('/api/exercise-library', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ library: exerciseLibrary }),
+      }).catch(() => {})
+    }, 300)
+
+    return () => window.clearTimeout(timer)
+  }, [exerciseLibrary, serverLibraryReady])
+
+  useEffect(() => {
     if (!activeRest) {
+      restBeepMarkerRef.current = ''
       localStorage.removeItem(getRestTimerStorageKey(session.id))
       return
     }
@@ -839,6 +1162,7 @@ function PlanRunner({ session, onFinish, onHome }: { session: SessionPayload; on
 
   useEffect(() => {
     if (!activeSecondsTimer) {
+      secondsBeepMarkerRef.current = ''
       localStorage.removeItem(getSecondsTimerStorageKey(session.id))
       return
     }
@@ -847,6 +1171,7 @@ function PlanRunner({ session, onFinish, onHome }: { session: SessionPayload; on
 
   useEffect(() => {
     if (!activeDurationTimer) {
+      durationBeepMarkerRef.current = ''
       localStorage.removeItem(getDurationTimerStorageKey(session.id))
       return
     }
@@ -854,7 +1179,12 @@ function PlanRunner({ session, onFinish, onHome }: { session: SessionPayload; on
   }, [activeDurationTimer, session.id])
 
   useEffect(() => {
-    if (!activeRest || activeRest.remainingSec <= 0) return
+    if (!activeRest) return
+
+    maybePlayTimerDoneBeep(activeRest.taskKey, activeRest.remainingSec, restBeepMarkerRef, playConfiguredDoneBeep)
+    if (activeRest.remainingSec <= 0) return
+
+    maybePlayCountdownBeep(activeRest.taskKey, activeRest.remainingSec, restBeepMarkerRef, playConfiguredCountdownBeep)
 
     const timer = window.setInterval(() => {
       setActiveRest((currentRest) => {
@@ -872,10 +1202,15 @@ function PlanRunner({ session, onFinish, onHome }: { session: SessionPayload; on
     }, 1000)
 
     return () => window.clearInterval(timer)
-  }, [activeRest])
+  }, [activeRest, playConfiguredCountdownBeep, playConfiguredDoneBeep])
 
   useEffect(() => {
-    if (!activeSecondsTimer || activeSecondsTimer.remainingSec <= 0) return
+    if (!activeSecondsTimer) return
+
+    maybePlayTimerDoneBeep(activeSecondsTimer.taskKey, activeSecondsTimer.remainingSec, secondsBeepMarkerRef, playConfiguredDoneBeep)
+    if (activeSecondsTimer.remainingSec <= 0) return
+
+    maybePlayCountdownBeep(activeSecondsTimer.taskKey, activeSecondsTimer.remainingSec, secondsBeepMarkerRef, playConfiguredCountdownBeep)
 
     const timer = window.setInterval(() => {
       setActiveSecondsTimer((currentTimer) => {
@@ -907,10 +1242,15 @@ function PlanRunner({ session, onFinish, onHome }: { session: SessionPayload; on
     }, 1000)
 
     return () => window.clearInterval(timer)
-  }, [activeSecondsTimer])
+  }, [activeSecondsTimer, playConfiguredCountdownBeep, playConfiguredDoneBeep])
 
   useEffect(() => {
-    if (!activeDurationTimer || activeDurationTimer.remainingSec <= 0) return
+    if (!activeDurationTimer) return
+
+    maybePlayTimerDoneBeep(activeDurationTimer.taskKey, activeDurationTimer.remainingSec, durationBeepMarkerRef, playConfiguredDoneBeep)
+    if (activeDurationTimer.remainingSec <= 0) return
+
+    maybePlayCountdownBeep(activeDurationTimer.taskKey, activeDurationTimer.remainingSec, durationBeepMarkerRef, playConfiguredCountdownBeep)
 
     const timer = window.setInterval(() => {
       setActiveDurationTimer((currentTimer) => {
@@ -943,7 +1283,7 @@ function PlanRunner({ session, onFinish, onHome }: { session: SessionPayload; on
     }, 1000)
 
     return () => window.clearInterval(timer)
-  }, [activeDurationTimer])
+  }, [activeDurationTimer, playConfiguredCountdownBeep, playConfiguredDoneBeep])
 
   const sortedBlocks = session.plan.blocks.map((block) => ({ ...block, items: [...block.items].sort((left, right) => left.order - right.order) }))
   const allTasks = sortedBlocks.flatMap((block) => block.items.flatMap((item) => buildTasks(item)))
@@ -951,6 +1291,8 @@ function PlanRunner({ session, onFinish, onHome }: { session: SessionPayload; on
   const completedTasks = allTasks.filter((task) => mergeEntry(task, progress[task.key]).done).length
   const remainingTasks = allTasks.length - completedTasks
   const completionRate = allTasks.length ? Math.round((completedTasks / allTasks.length) * 100) : 0
+  const startedAtText = formatKstDateTime(session.startedAt || session.createdAt)
+  const elapsedText = formatElapsedTime(session.startedAt || session.createdAt, new Date(elapsedNow).toISOString())
   const savedGuide = selectedExercise ? exerciseLibrary[normalizeExerciseName(selectedExercise.name)] : undefined
   const selectedGuide = selectedExercise ? (savedGuide ?? buildDynamicGuide(selectedExercise.name, selectedExercise.loadType)) : null
   const selectedImageUrl = selectedGuide?.imageUrl ?? ''
@@ -1065,11 +1407,11 @@ function PlanRunner({ session, onFinish, onHome }: { session: SessionPayload; on
     setImageCandidates([])
     setImageCandidatePage(0)
     setImageLoading(true)
+    setGuideEditMode(false)
     setExerciseLibrary((current) => ({
       ...current,
       [normalizeExerciseName(selectedExercise.name)]: nextGuide,
     }))
-    setGuideEditMode(false)
     setGuideDraft(toGuideDraft(selectedExercise.name, nextGuide))
   }
 
@@ -1111,6 +1453,7 @@ function PlanRunner({ session, onFinish, onHome }: { session: SessionPayload; on
 
     if (typeof restDuration === 'number' && restDuration > 0) {
       const startedAt = getNowMs()
+      ensurePlannerAudioContext()
       setActiveRest({
         itemKey,
         taskKey: task.key,
@@ -1144,6 +1487,7 @@ function PlanRunner({ session, onFinish, onHome }: { session: SessionPayload; on
     }
 
     const startedAt = getNowMs()
+    ensurePlannerAudioContext()
     setProgress((current) => ({
       ...current,
       [task.key]: {
@@ -1183,6 +1527,7 @@ function PlanRunner({ session, onFinish, onHome }: { session: SessionPayload; on
 
     const totalSec = Math.round(minutes * 60)
     const startedAt = getNowMs()
+    ensurePlannerAudioContext()
     setProgress((current) => ({
       ...current,
       [task.key]: {
@@ -1199,6 +1544,36 @@ function PlanRunner({ session, onFinish, onHome }: { session: SessionPayload; on
     })
   }
 
+  const handleSoundTest = () => {
+    if (isSoundTesting || soundLevel === 'off') return
+
+    ensurePlannerAudioContext()
+    setIsSoundTesting(true)
+
+    soundTestTimeoutsRef.current.forEach((timeoutId) => window.clearTimeout(timeoutId))
+    soundTestTimeoutsRef.current = [
+      window.setTimeout(() => playConfiguredCountdownBeep(), 0),
+      window.setTimeout(() => playConfiguredCountdownBeep(), 700),
+      window.setTimeout(() => playConfiguredCountdownBeep(), 1400),
+      window.setTimeout(() => playConfiguredDoneBeep(), 2100),
+      window.setTimeout(() => {
+        setIsSoundTesting(false)
+        soundTestTimeoutsRef.current = []
+      }, 2600),
+    ]
+  }
+
+  const wakeLockLabel =
+    !keepScreenAwake
+      ? '화면 안꺼짐 꺼짐'
+      : wakeLockStatus === 'active'
+      ? '화면 안꺼짐 켜짐'
+      : wakeLockStatus === 'unsupported'
+        ? '화면 안꺼짐 미지원'
+        : wakeLockStatus === 'error'
+          ? '화면 안꺼짐 실패'
+          : '화면 안꺼짐 확인중'
+
   return (
     <main className="pt-page-shell pt-run-shell">
       <section className="pt-hero-card">
@@ -1209,16 +1584,39 @@ function PlanRunner({ session, onFinish, onHome }: { session: SessionPayload; on
       </section>
 
       <section className="pt-panel pt-board-panel">
-        <div className="pt-panel-heading">
-          <div><p className="pt-panel-kicker">운동 진행</p><h2>{session.plan.date}</h2></div>
-          {session.plan.focus?.length ? <p className="pt-chip-row">{session.plan.focus.join(' / ')}</p> : null}
-        </div>
-        <p className="pt-panel-help">체크박스 옆 입력칸은 실제 수행 기록입니다. 기본으로 목표값이 들어가 있으니, 실제로 다르게 했을 때만 바꾸면 됩니다.</p>
-        <div className="pt-summary-grid">
-          <article className="pt-summary-card"><span>전체</span><strong>{allTasks.length}</strong></article>
-          <article className="pt-summary-card"><span>완료</span><strong>{completedTasks}</strong></article>
-          <article className="pt-summary-card"><span>남음</span><strong>{remainingTasks}</strong></article>
-          <article className="pt-summary-card"><span>진행률</span><strong>{completionRate}%</strong></article>
+        <div className="pt-board-sticky">
+          <div className="pt-panel-heading">
+            <div><p className="pt-panel-kicker">운동 진행</p><h2>{session.plan.date}</h2></div>
+            <div className="pt-panel-tools">
+              {session.plan.focus?.length ? <p className="pt-chip-row">{session.plan.focus.join(' / ')}</p> : null}
+              <div className="pt-setting-group">
+                <span className={`pt-status-chip is-${keepScreenAwake ? wakeLockStatus : 'idle'}`}>{wakeLockLabel}</span>
+                <button type="button" className={`secondary${keepScreenAwake ? ' is-selected' : ''}`} onClick={() => setKeepScreenAwake((current) => !current)}>
+                  {keepScreenAwake ? '끄기' : '켜기'}
+                </button>
+              </div>
+              <div className="pt-setting-group">
+                <span className="pt-setting-label">소리</span>
+                <div className="pt-segmented-control">
+                  <button type="button" className={`secondary${soundLevel === 'off' ? ' is-selected' : ''}`} onClick={() => setSoundLevel('off')}>무음</button>
+                  <button type="button" className={`secondary${soundLevel === 'medium' ? ' is-selected' : ''}`} onClick={() => setSoundLevel('medium')}>중간</button>
+                  <button type="button" className={`secondary${soundLevel === 'loud' ? ' is-selected' : ''}`} onClick={() => setSoundLevel('loud')}>크게</button>
+                </div>
+              </div>
+              <button type="button" className="secondary" onClick={handleSoundTest} disabled={isSoundTesting || soundLevel === 'off'}>
+                {isSoundTesting ? '테스트 중...' : '소리 테스트'}
+              </button>
+            </div>
+          </div>
+          <p className="pt-panel-help">체크박스 옆 입력칸은 실제 수행 기록입니다. 기본으로 목표값이 들어가 있으니, 실제로 다르게 했을 때만 바꾸면 됩니다.</p>
+          <div className="pt-summary-grid">
+            <article className="pt-summary-card"><span>전체</span><strong>{allTasks.length}</strong></article>
+            <article className="pt-summary-card"><span>완료</span><strong>{completedTasks}</strong></article>
+            <article className="pt-summary-card"><span>남음</span><strong>{remainingTasks}</strong></article>
+            <article className="pt-summary-card"><span>진행률</span><strong>{completionRate}%</strong></article>
+            <article className="pt-summary-card"><span>시작</span><strong>{startedAtText.slice(11)}</strong></article>
+            <article className="pt-summary-card"><span>운동시간</span><strong>{elapsedText}</strong></article>
+          </div>
         </div>
         {session.plan.notes ? <p className="pt-plan-note">주의: {session.plan.notes}</p> : null}
         <div className="pt-block-list">
@@ -1262,6 +1660,7 @@ function PlanRunner({ session, onFinish, onHome }: { session: SessionPayload; on
                                     {task.inputs.includes('actualSeconds') ? <TaskField label={"\uC2DC\uAC04(\uCD08)"}><div className="pt-timer-control"><input type="number" inputMode="numeric" placeholder={"\uC2E4\uC81C \uCD08"} value={entry.actualSeconds} onChange={(event) => setField(task, "actualSeconds", event.target.value)} /><button type="button" className="secondary" onClick={() => handleSecondsTimer(task, entry)}>{activeSecondsTimer?.taskKey === task.key ? "\uC815\uC9C0" : "\uC2DC\uC791"}</button></div></TaskField> : null}
                                     {task.inputs.includes('actualDurationMin') ? <TaskField label={"\uC2DC\uAC04(\uBD84)"}><div className="pt-timer-control"><input type="number" inputMode="numeric" placeholder={"\uC2E4\uC81C \uBD84"} value={entry.actualDurationMin} onChange={(event) => setField(task, "actualDurationMin", event.target.value)} /><button type="button" className="secondary" onClick={() => handleDurationTimer(task, entry)}>{activeDurationTimer?.taskKey === task.key ? "\uC815\uC9C0" : "\uC2DC\uC791"}</button>{activeDurationTimer?.taskKey === task.key ? <span className="pt-inline-timer">{`${String(Math.floor(activeDurationTimer.remainingSec / 60)).padStart(2, "0")}:${String(activeDurationTimer.remainingSec % 60).padStart(2, "0")}`}</span> : null}</div></TaskField> : null}
                                     {task.inputs.includes('actualDistanceKm') ? <TaskField label={"\uAC70\uB9AC(km)"}><input type="number" inputMode="decimal" placeholder={"\uC2E4\uC81C km"} value={entry.actualDistanceKm} onChange={(event) => setField(task, "actualDistanceKm", event.target.value)} /></TaskField> : null}
+                                    {task.inputs.includes('actualIncline') ? <TaskField label={"\uACBD\uC0AC\uB3C4"}><input type="number" inputMode="decimal" placeholder={"\uC2E4\uC81C \uACBD\uC0AC\uB3C4"} value={entry.actualIncline} onChange={(event) => setField(task, "actualIncline", event.target.value)} /></TaskField> : null}
                                   </div>
                                 ) : task.inputs.includes('actualSeconds') ? (
                                   <div className="pt-task-inputs">
@@ -1270,6 +1669,12 @@ function PlanRunner({ session, onFinish, onHome }: { session: SessionPayload; on
                                 ) : task.inputs.includes('actualDurationMin') ? (
                                   <div className="pt-task-inputs">
                                     <TaskField label={"\uC2DC\uAC04(\uBD84)"}><div className="pt-timer-control"><input type="number" inputMode="numeric" placeholder={"\uC2E4\uC81C \uBD84"} value={entry.actualDurationMin} onChange={(event) => setField(task, "actualDurationMin", event.target.value)} /><button type="button" className="secondary" onClick={() => handleDurationTimer(task, entry)}>{activeDurationTimer?.taskKey === task.key ? "\uC815\uC9C0" : "\uC2DC\uC791"}</button>{activeDurationTimer?.taskKey === task.key ? <span className="pt-inline-timer">{`${String(Math.floor(activeDurationTimer.remainingSec / 60)).padStart(2, "0")}:${String(activeDurationTimer.remainingSec % 60).padStart(2, "0")}`}</span> : null}</div></TaskField>
+                                    {task.inputs.includes('actualIncline') ? <TaskField label={"\uACBD\uC0AC\uB3C4"}><input type="number" inputMode="decimal" placeholder={"\uC2E4\uC81C \uACBD\uC0AC\uB3C4"} value={entry.actualIncline} onChange={(event) => setField(task, "actualIncline", event.target.value)} /></TaskField> : null}
+                                  </div>
+                                ) : task.inputs.includes('actualDistanceKm') ? (
+                                  <div className="pt-task-inputs">
+                                    <TaskField label={"\uAC70\uB9AC(km)"}><input type="number" inputMode="decimal" placeholder={"\uC2E4\uC81C km"} value={entry.actualDistanceKm} onChange={(event) => setField(task, "actualDistanceKm", event.target.value)} /></TaskField>
+                                    {task.inputs.includes('actualIncline') ? <TaskField label={"\uACBD\uC0AC\uB3C4"}><input type="number" inputMode="decimal" placeholder={"\uC2E4\uC81C \uACBD\uC0AC\uB3C4"} value={entry.actualIncline} onChange={(event) => setField(task, "actualIncline", event.target.value)} /></TaskField> : null}
                                   </div>
                                 ) : (
                                   <div className="pt-task-hint">체크 후 필요할 때만 값 수정</div>
@@ -1338,8 +1743,11 @@ function PlanRunner({ session, onFinish, onHome }: { session: SessionPayload; on
 function ResultPage({ session, onBack, onHome }: { session: SessionPayload; onBack: () => void; onHome: () => void }) {
   const progress = useMemo(() => loadProgress(session.id), [session.id])
   const taskComments = useMemo(() => loadTaskComments(session.id), [session.id])
-  const resultText = useMemo(() => buildResultText(session.plan, progress, taskComments), [progress, session.plan, taskComments])
+  const resultText = useMemo(() => buildResultText(session, progress, taskComments), [progress, session, taskComments])
   const [copyStatus, setCopyStatus] = useState('')
+  const startedAtText = formatKstDateTime(session.startedAt || session.createdAt)
+  const finishedAtText = formatKstDateTime(session.finishedAt)
+  const elapsedText = formatElapsedTime(session.startedAt || session.createdAt, session.finishedAt)
 
   const handleCopy = async () => {
     try {
@@ -1368,6 +1776,9 @@ function ResultPage({ session, onBack, onHome }: { session: SessionPayload; onBa
             <button type="button" className="primary" onClick={handleCopy}>복사</button>
           </div>
         </div>
+        <p className="pt-panel-help">시작 시간 {startedAtText}</p>
+        <p className="pt-panel-help">종료 시간 {finishedAtText}</p>
+        <p className="pt-panel-help">운동시간 {elapsedText}</p>
         <textarea className="pt-result-output" value={resultText} readOnly aria-label="Workout result output" />
         {copyStatus ? <p className="pt-copy-status">{copyStatus}</p> : null}
       </section>
@@ -1402,8 +1813,10 @@ function HelpPage({ onHome }: { onHome: () => void }) {
           <div><p className="pt-panel-kicker">2. 운동플랜</p><h2>운동 진행하기</h2></div>
         </div>
         <div className="pt-help-list">
+          <figure className="pt-help-shot"><img src="/usage-assets/workout-run-screen.png" alt="운동 진행 화면 예시" /><figcaption>운동 시작을 누르면 이 화면에서 진행 상황을 보면서 바로 체크할 수 있습니다.</figcaption></figure>
           <div className="pt-help-item"><strong>세트 체크</strong><span>완료한 세트부터 차례대로 체크합니다.</span></div>
-          <div className="pt-help-item"><strong>실제 수행값 수정</strong><span>목표와 다르게 했을 때만 회수, 중량, 시간을 수정합니다.</span></div>
+          <div className="pt-help-item"><strong>실제 수행값 수정</strong><span>목표와 다르게 했을 때만 회수, 중량, 시간을 수정합니다. 시간 기반 운동도 같은 자리에서 바로 체크할 수 있습니다.</span></div>
+          <div className="pt-help-item"><strong>코멘트 기록</strong><span>세트마다 코멘트를 남길 수 있어서, 운동 중 느낀 점이나 다음에 볼 피드백을 같이 기록할 수 있습니다.</span></div>
           <div className="pt-help-item"><strong>휴식 타이머 확인</strong><span>세트를 체크하면 휴식 시간이 자동으로 시작되고, 필요하면 직접 종료할 수 있습니다.</span></div>
         </div>
       </section>
@@ -1435,7 +1848,7 @@ export default function PtPlannerPage() {
   const [copyStatus, setCopyStatus] = useState('')
 
   const promptUrl = `${window.location.origin}/pt-guide/workout-plan-ai-prompt.html`
-  const session = useMemo(() => readSession(sessionId), [sessionId])
+  const session = readSession(sessionId)
 
   useEffect(() => {
     if (viewMode === 'edit') {
@@ -1495,12 +1908,14 @@ export default function PtPlannerPage() {
 
   const handleStart = () => {
     if (!validation.plan) return
+    const startedAt = new Date().toISOString()
     const nextSessionId = `session-${getNowMs()}-${Math.random().toString(36).slice(2, 8)}`
     const payload: SessionPayload = {
       id: nextSessionId,
       yamlText,
       plan: validation.plan,
-      createdAt: new Date().toISOString(),
+      createdAt: startedAt,
+      startedAt,
     }
 
     localStorage.setItem(getSessionStorageKey(nextSessionId), JSON.stringify(payload))
@@ -1537,8 +1952,13 @@ export default function PtPlannerPage() {
       return (
         <PlanRunner
           session={session}
-          onHome={() => returnToMain({ clearDraft: true })}
+          onHome={() => returnToMain()}
           onFinish={() => {
+            const nextSession: SessionPayload = {
+              ...session,
+              finishedAt: new Date().toISOString(),
+            }
+            localStorage.setItem(getSessionStorageKey(session.id), JSON.stringify(nextSession))
             replaceView('result', session.id)
             setViewMode('result')
           }}
@@ -1549,7 +1969,7 @@ export default function PtPlannerPage() {
     return (
       <ResultPage
         session={session}
-        onHome={() => returnToMain({ clearDraft: true })}
+        onHome={() => returnToMain()}
         onBack={() => {
           replaceView('run', session.id)
           setViewMode('run')
@@ -1591,6 +2011,10 @@ export default function PtPlannerPage() {
     </main>
   )
 }
+
+
+
+
 
 
 

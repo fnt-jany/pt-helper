@@ -134,11 +134,29 @@
   padding-right: 0;
 }
 
+.pt-board-sticky {
+  position: sticky;
+  top: 8px;
+  z-index: 20;
+  padding: 10px 0 12px;
+  margin-bottom: 8px;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid rgba(216, 221, 232, 0.85);
+}
+
 .pt-board-panel > .pt-panel-heading,
 .pt-board-panel > .pt-panel-help,
 .pt-board-panel > .pt-summary-grid,
 .pt-board-panel > .pt-plan-note,
 .pt-board-panel > .pt-actions-row {
+  padding-left: 10px;
+  padding-right: 10px;
+}
+
+.pt-board-sticky > .pt-panel-heading,
+.pt-board-sticky > .pt-panel-help,
+.pt-board-sticky > .pt-summary-grid {
   padding-left: 10px;
   padding-right: 10px;
 }
@@ -435,6 +453,12 @@ button:disabled {
 
   .pt-run-shell .pt-panel {
     padding: 10px 8px;
+  }
+
+  .pt-board-sticky {
+    top: 4px;
+    padding-top: 8px;
+    padding-bottom: 10px;
   }
 
   .pt-run-shell .pt-board-panel {
@@ -773,6 +797,32 @@ button.ghost {
   font-weight: 700;
 }
 
+.pt-status-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 8px 12px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 700;
+  background: #eef2f8;
+  color: #4b5a77;
+}
+
+.pt-status-chip.is-active {
+  background: #edf9f0;
+  color: #20613a;
+}
+
+.pt-status-chip.is-error {
+  background: #fff1f0;
+  color: #8d2a22;
+}
+
+.pt-status-chip.is-unsupported {
+  background: #f3f4f6;
+  color: #4b5563;
+}
+
 .pt-guide-image-error {
   margin: 0;
   color: #b42318;
@@ -843,6 +893,40 @@ button.ghost {
 
 .pt-guide-empty {
   align-items: start;
+}
+
+.pt-panel-tools {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.pt-setting-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pt-setting-label {
+  font-size: 13px;
+  font-weight: 700;
+  color: #4b5a77;
+}
+
+.pt-segmented-control {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+button.is-selected {
+  background: #175cd3;
+  border-color: #175cd3;
+  color: #fff;
 }
 
 .pt-guide-form label {

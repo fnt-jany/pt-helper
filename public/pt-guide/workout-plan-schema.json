@@ -143,6 +143,11 @@
           "items": {
             "$ref": "#/$defs/set"
           }
+        },
+        "targetIncline": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 30
         }
       },
       "allOf": [

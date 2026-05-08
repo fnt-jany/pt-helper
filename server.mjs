@@ -1,4 +1,5 @@
-import express from 'express'
+﻿import express from 'express'
+import fs from 'node:fs/promises'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -7,8 +8,12 @@ import { fileURLToPath } from 'node:url'
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 const distDir = path.join(__dirname, 'dist')
+const dataDir = path.join(__dirname, 'data')
+const exerciseLibraryPath = path.join(dataDir, 'exercise-library.json')
 const app = express()
 const execFileAsync = promisify(execFile)
+
+app.use(express.json({ limit: '1mb' }))
 
 function decodeEscapedJsonString(value) {
   return JSON.parse(`"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`)
@@ -17,6 +22,53 @@ function decodeEscapedJsonString(value) {
 function normalizeHttpUrl(value) {
   return value.replace(/^http:\/\//i, 'https://')
 }
+
+async function loadExerciseLibraryFile() {
+  try {
+    const raw = await fs.readFile(exerciseLibraryPath, 'utf8')
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+      return {}
+    }
+    throw error
+  }
+}
+
+async function saveExerciseLibraryFile(library) {
+  await fs.mkdir(dataDir, { recursive: true })
+  await fs.writeFile(exerciseLibraryPath, JSON.stringify(library, null, 2), 'utf8')
+}
+
+app.get('/api/exercise-library', async (_req, res) => {
+  try {
+    const library = await loadExerciseLibraryFile()
+    res.json({ library })
+  } catch (error) {
+    res.status(500).json({
+      error: error instanceof Error ? error.message : String(error),
+    })
+  }
+})
+
+app.put('/api/exercise-library', async (req, res) => {
+  const library = req.body?.library
+  if (!library || typeof library !== 'object' || Array.isArray(library)) {
+    res.status(400).json({ error: 'invalid library' })
+    return
+  }
+
+  try {
+    await saveExerciseLibraryFile(library)
+    res.json({ ok: true })
+  } catch (error) {
+    res.status(500).json({
+      error: error instanceof Error ? error.message : String(error),
+    })
+  }
+})
+
 
 app.use('/api/naver-images', async (req, res, next) => {
   if (req.method !== 'GET') {
@@ -31,7 +83,7 @@ app.use('/api/naver-images', async (req, res, next) => {
   }
 
   try {
-    const searchTerm = `${query} 운동 자세`
+    const searchTerm = `${query} \uC6B4\uB3D9 \uC790\uC138`
     const searchUrl = `https://search.naver.com/search.naver?where=image&sm=tab_jum&query=${encodeURIComponent(searchTerm)}`
     const { stdout } = await execFileAsync(
       'curl.exe',
@@ -137,3 +189,6 @@ const port = Number(process.env.PORT || '3008')
 app.listen(port, '0.0.0.0', () => {
   console.log(`PT helper server listening on http://0.0.0.0:${port}`)
 })
+
+
+

@@ -13,6 +13,7 @@ blocks:
         loadType: timed
         transitionRestSec: 60
         durationMin: 10
+        targetIncline: 3
         notes: 천천히 체온 올리기
   - type: main
     name: 메인 운동

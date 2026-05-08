@@ -122,6 +122,11 @@ export const workoutPlanSchema = {
           "minimum": 0,
           "maximum": 1800
         },
+        "targetIncline": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 30
+        },
         "durationMin": {
           "type": "integer",
           "minimum": 1,
